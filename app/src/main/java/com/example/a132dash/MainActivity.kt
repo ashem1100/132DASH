@@ -1,10 +1,22 @@
 package com.example.a132dash
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.session.MediaController
 import android.content.Intent
 import android.os.Bundle
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -16,6 +28,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,17 +47,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -63,17 +84,27 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
 import com.example.a132dash.media.MediaSessionController
 import com.example.a132dash.media.MediaSessionListenerService
 import com.example.a132dash.ui.theme._132DASHTheme
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import kotlin.math.roundToInt
 
 private val Background = Color(0xFF000000)
 private val Panel = Color(0xFF151D22)
@@ -88,6 +119,16 @@ private data class MusicAppItem(
     val isAudioCategory: Boolean,
     val suggestedForMusic: Boolean
 )
+
+private data class SavedMapDestination(
+    val id: String,
+    val name: String,
+    val latitude: Double,
+    val longitude: Double,
+    val icon: String = "📍"
+)
+
+private data class SharedMapPlace(val latitude: Double, val longitude: Double, val suggestedName: String)
 
 @Composable
 private fun DashGlyph(name: String, tint: Color, modifier: Modifier = Modifier) {
@@ -132,6 +173,9 @@ private fun DashGlyph(name: String, tint: Color, modifier: Modifier = Modifier) 
                 "pause" -> { line(8f, 5f, 8f, 19f); line(16f, 5f, 16f, 19f) }
                 "previous" -> { line(6f, 5f, 6f, 19f); drawPath(Path().apply { moveTo(19f, 5f); lineTo(9f, 12f); lineTo(19f, 19f); close() }, tint) }
                 "next" -> { line(18f, 5f, 18f, 19f); drawPath(Path().apply { moveTo(5f, 5f); lineTo(15f, 12f); lineTo(5f, 19f); close() }, tint) }
+                "navigate" -> drawPath(Path().apply {
+                    moveTo(12f, 2.5f); lineTo(20.5f, 21f); lineTo(12f, 16.2f); lineTo(3.5f, 21f); close()
+                }, tint)
                 "heart" -> drawPath(Path().apply {
                     moveTo(12f, 20f); cubicTo(10f, 18f, 3f, 13f, 3f, 8.5f)
                     cubicTo(3f, 3f, 9f, 2f, 12f, 7f); cubicTo(15f, 2f, 21f, 3f, 21f, 8.5f)
@@ -161,8 +205,11 @@ private fun openNotificationAccessSettings(context: android.content.Context) {
 }
 
 class MainActivity : ComponentActivity() {
+    private val sharedMapPlace = mutableStateOf<SharedMapPlace?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        receiveSharedMapIntent(intent)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.statusBars())
@@ -170,17 +217,55 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             _132DASHTheme(dynamicColor = false, darkTheme = true) {
-                Dashboard()
+                Dashboard(sharedMapPlace.value) {
+                    sharedMapPlace.value = null
+                    setIntent(Intent(this@MainActivity, MainActivity::class.java))
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receiveSharedMapIntent(intent)
+    }
+
+    private fun receiveSharedMapIntent(intent: Intent?) {
+        if (intent == null) return
+        val sharedText = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
+            Intent.ACTION_VIEW -> intent.dataString.orEmpty()
+            else -> return
+        }
+        val title = intent.getCharSequenceExtra(Intent.EXTRA_TITLE)?.toString().orEmpty()
+        val directMatch = parseSharedMapPlace(sharedText, title)
+        if (directMatch != null) {
+            sharedMapPlace.value = directMatch
+            return
+        }
+        val sharedUrl = Regex("https?://\\S+").find(sharedText)?.value?.trimEnd(')', ']', '.', ',')
+        if (sharedUrl == null) {
+            android.widget.Toast.makeText(this, "Couldn't read a location from that share", android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch {
+            val resolvedText = withContext(Dispatchers.IO) { resolveSharedMapUrl(sharedUrl) }
+            val resolvedPlace = parseSharedMapPlace(resolvedText, title)
+            if (resolvedPlace != null) {
+                sharedMapPlace.value = resolvedPlace
+            } else {
+                android.widget.Toast.makeText(this@MainActivity, "This map link doesn't include readable coordinates", android.widget.Toast.LENGTH_LONG).show()
             }
         }
     }
 }
 
 @Composable
-private fun Dashboard() {
+private fun Dashboard(sharedPlace: SharedMapPlace?, onShareHandled: () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxWidth > maxHeight) {
-            LandscapeDashboard()
+            LandscapeDashboard(sharedPlace, onShareHandled)
         } else {
             PortraitDashboard()
         }
@@ -233,21 +318,47 @@ private fun PortraitDashboard() {
 }
 
 @Composable
-private fun LandscapeDashboard() {
+private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () -> Unit) {
     var selectedTab by remember { mutableStateOf("Drive") }
+    var settingsSection by remember { mutableStateOf<String?>(null) }
     var carTapped by remember { mutableStateOf(false) }
     val media = rememberMediaSessionController()
     val context = LocalContext.current
-    val allMusicLaunchers = remember(context) { discoverMusicApps(context) }
     val preferences = remember(context) { context.getSharedPreferences("dashboard_settings", android.content.Context.MODE_PRIVATE) }
     var selectedMusicPackages by remember(context) {
-        val saved = preferences.getStringSet("music_apps", null)
-        val initial = if (saved != null) {
-            allMusicLaunchers.filter { it.packageName in saved }.take(4).map { it.packageName }.toSet()
-        } else {
-            allMusicLaunchers.filter { it.suggestedForMusic }.take(4).map { it.packageName }.toSet()
+        mutableStateOf(preferences.getStringSet("music_apps", null)?.toSet() ?: emptySet())
+    }
+    var pinnedPackages by remember(context) {
+        mutableStateOf(preferences.getStringSet("pinned_apps", null)?.toSet() ?: emptySet())
+    }
+    var savedDestinations by remember(context) { mutableStateOf(readSavedDestinations(preferences)) }
+    var sharedDestinationName by remember(sharedPlace) { mutableStateOf(sharedPlace?.suggestedName.orEmpty()) }
+    var allMusicLaunchers by remember(context) { mutableStateOf(emptyList<MusicAppItem>()) }
+    var appListLoaded by remember(context) { mutableStateOf(false) }
+
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val cachedApps = withContext(Dispatchers.IO) { LauncherCatalogCache.read(context) }
+        if (cachedApps.isNotEmpty()) {
+            allMusicLaunchers = cachedApps
+            appListLoaded = true
+            if (!preferences.contains("music_apps")) {
+                val suggested = cachedApps.filter { it.suggestedForMusic }.take(4).map { it.packageName }.toSet()
+                selectedMusicPackages = suggested
+                preferences.edit().putStringSet("music_apps", suggested).apply()
+            }
         }
-        mutableStateOf(initial)
+
+        val installedApps = withContext(Dispatchers.IO) { discoverMusicApps(context) }
+        if (installedApps.isNotEmpty()) {
+            allMusicLaunchers = installedApps
+            withContext(Dispatchers.IO) { LauncherCatalogCache.write(context, installedApps) }
+            if (!preferences.contains("music_apps")) {
+                val suggested = installedApps.filter { it.suggestedForMusic }.take(4).map { it.packageName }.toSet()
+                selectedMusicPackages = suggested
+                preferences.edit().putStringSet("music_apps", suggested).apply()
+            }
+        }
+        appListLoaded = true
     }
     val musicPage = selectedTab == "Music"
     val pageArtwork = media?.current()?.let { MediaSessionController.cover(it)?.asImageBitmap() }
@@ -288,23 +399,66 @@ private fun LandscapeDashboard() {
                 allMusicLaunchers.filter { it.packageName in selectedMusicPackages }
             )
         } else if (selectedTab == "Settings") {
-            MusicAppSettingsPage(
-                Modifier.weight(1f).fillMaxWidth(),
-                apps = allMusicLaunchers,
-                selectedPackages = selectedMusicPackages,
-                onToggle = { packageName ->
-                    selectedMusicPackages = if (packageName in selectedMusicPackages) {
-                        selectedMusicPackages - packageName
-                    } else {
-                        if (selectedMusicPackages.size < 4) {
+            when (settingsSection) {
+                "apps" -> MusicAppSettingsPage(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    apps = allMusicLaunchers,
+                    selectedPackages = selectedMusicPackages,
+                    pinnedPackages = pinnedPackages,
+                    isLoading = !appListLoaded,
+                    onToggle = { packageName ->
+                        selectedMusicPackages = if (packageName in selectedMusicPackages) {
+                            selectedMusicPackages - packageName
+                        } else if (selectedMusicPackages.size < 4) {
                             selectedMusicPackages + packageName
                         } else {
                             android.widget.Toast.makeText(context, "You can select up to 4 apps", android.widget.Toast.LENGTH_SHORT).show()
                             selectedMusicPackages
                         }
-                    }
-                    preferences.edit().putStringSet("music_apps", selectedMusicPackages.toSet()).apply()
-                }
+                        preferences.edit().putStringSet("music_apps", selectedMusicPackages.toSet()).apply()
+                    },
+                    onTogglePin = { packageName ->
+                        val updatedPins = if (packageName in pinnedPackages) {
+                            pinnedPackages - packageName
+                        } else if (pinnedPackages.size < 6) {
+                            pinnedPackages + packageName
+                        } else {
+                            android.widget.Toast.makeText(context, "You can pin up to 6 apps", android.widget.Toast.LENGTH_SHORT).show()
+                            pinnedPackages
+                        }
+                        pinnedPackages = updatedPins
+                        preferences.edit().putStringSet("pinned_apps", updatedPins.toSet()).apply()
+                    },
+                    onBack = { settingsSection = null }
+                )
+                "map" -> MapDestinationSettingsPage(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    destinations = savedDestinations,
+                    onChange = { updated ->
+                        savedDestinations = updated
+                        preferences.edit().putString("map_destinations", encodeDestinations(updated)).apply()
+                    },
+                    onBack = { settingsSection = null }
+                )
+                else -> SettingsHomePage(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    onApps = { settingsSection = "apps" },
+                    onMap = { settingsSection = "map" }
+                )
+            }
+        } else if (selectedTab == "Apps") {
+            AppsPage(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                apps = allMusicLaunchers,
+                pinnedPackages = pinnedPackages,
+                isLoading = !appListLoaded,
+                onLaunch = { launchMusicApp(context, it.packageName) }
+            )
+        } else if (selectedTab == "Map") {
+            SavedDestinationsPage(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                destinations = savedDestinations,
+                onOpenSettings = { selectedTab = "Settings"; settingsSection = "map" }
             )
         } else {
             Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -313,7 +467,7 @@ private fun LandscapeDashboard() {
                     CompactCar(Modifier.weight(1.28f).fillMaxWidth(), carRotation) { carTapped = !carTapped }
                 }
                 LandscapeMap(Modifier.weight(1.5f).fillMaxSize())
-                LandscapePlayer(Modifier.weight(1.15f).fillMaxSize(), media)
+                LandscapePlayer(Modifier.weight(1.15f).fillMaxSize(), media) { selectedTab = "Music" }
             }
         }
 
@@ -325,24 +479,63 @@ private fun LandscapeDashboard() {
             listOf(
                 "Drive" to "home",
                 "Music" to "music",
-                "Radio" to "radio",
+                "Map" to "map",
                 "Apps" to "apps",
                 "Settings" to "settings"
             ).forEach { (label, icon) ->
                 val active = selectedTab == label
                 Column(
                     Modifier.weight(1f).fillMaxSize()
-                        .background(if (active) Color.White.copy(alpha = .16f) else Color.White.copy(alpha = .075f), RoundedCornerShape(16.dp))
-                        .border(1.dp, Color.White.copy(alpha = if (active) .25f else .12f), RoundedCornerShape(16.dp))
-                        .clickable { selectedTab = label },
+                        .background(
+                            if (active) Brush.verticalGradient(listOf(Accent.copy(alpha = .3f), Accent.copy(alpha = .12f)))
+                            else Brush.verticalGradient(listOf(Color.White.copy(alpha = .09f), Color.White.copy(alpha = .045f))),
+                            RoundedCornerShape(18.dp)
+                        )
+                        .border(1.dp, if (active) Accent.copy(alpha = .5f) else Color.White.copy(alpha = .1f), RoundedCornerShape(18.dp))
+                        .clickable {
+                            selectedTab = label
+                            if (label == "Settings") settingsSection = null
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
                 ) {
-                    DashGlyph(icon, if (active) Accent else Color.White, Modifier.size(25.dp))
-                    Text(label, color = if (active) Color.White else Color(0xFFD0D6D9), fontSize = 11.sp, lineHeight = 13.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
+                    DashGlyph(icon, if (active) Color(0xFF66B6FF) else Color.White.copy(alpha = .78f), Modifier.size(24.dp))
+                    Text(label, color = if (active) Color.White else Color(0xFFC2CBD1), fontSize = 11.sp, lineHeight = 13.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
                 }
             }
+        }
+        if (sharedPlace != null) {
+            AlertDialog(
+                onDismissRequest = onShareHandled,
+                title = { Text("Save destination") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("${sharedPlace.latitude}, ${sharedPlace.longitude}", color = Muted, fontSize = 12.sp)
+                        OutlinedTextField(
+                            value = sharedDestinationName,
+                            onValueChange = { sharedDestinationName = it },
+                            singleLine = true,
+                            label = { Text("Destination name") }
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(enabled = sharedDestinationName.isNotBlank(), onClick = {
+                        val added = SavedMapDestination(
+                            id = System.currentTimeMillis().toString(),
+                            name = sharedDestinationName.trim(),
+                            latitude = sharedPlace.latitude,
+                            longitude = sharedPlace.longitude
+                        )
+                        savedDestinations = savedDestinations + added
+                        preferences.edit().putString("map_destinations", encodeDestinations(savedDestinations)).apply()
+                        selectedTab = "Map"
+                        onShareHandled()
+                    }) { Text("SAVE") }
+                },
+                dismissButton = { TextButton(onClick = onShareHandled) { Text("CANCEL") } }
+            )
         }
     }
     }
@@ -539,11 +732,431 @@ private fun MusicAppChip(app: MusicAppItem, selected: Boolean, onClick: () -> Un
 }
 
 @Composable
+private fun AppsPage(
+    modifier: Modifier,
+    apps: List<MusicAppItem>,
+    pinnedPackages: Set<String>,
+    isLoading: Boolean,
+    onLaunch: (MusicAppItem) -> Unit
+) {
+    val pinned = apps.filter { it.packageName in pinnedPackages }
+    val orderedApps = pinned + apps.filterNot { it.packageName in pinnedPackages }
+
+    when {
+        isLoading -> Box(modifier, contentAlignment = Alignment.Center) {
+            Text("Loading apps…", color = Color.White.copy(alpha = .7f), fontSize = 14.sp)
+        }
+        apps.isEmpty() -> Box(modifier, contentAlignment = Alignment.Center) {
+            Text("No launchable apps found", color = Color.White.copy(alpha = .7f), fontSize = 14.sp)
+        }
+        else -> LazyVerticalGrid(
+            columns = GridCells.Fixed(6),
+            modifier = modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            gridItems(orderedApps, key = { it.packageName }) { app ->
+                AppTile(app, onLaunch)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppTile(app: MusicAppItem, onLaunch: (MusicAppItem) -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().height(108.dp).clickable { onLaunch(app) }.padding(horizontal = 4.dp, vertical = 5.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Image(app.icon, contentDescription = app.label, contentScale = ContentScale.Fit,
+            modifier = Modifier.size(64.dp).clip(RoundedCornerShape(15.dp)))
+        Text(app.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+            maxLines = 2, lineHeight = 13.sp, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun SettingsHomePage(modifier: Modifier, onApps: () -> Unit, onMap: () -> Unit) {
+    Column(modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("SETTINGS", color = Color(0xFF9BCBFF), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+        SettingsOptionCard("Apps", "Choose music players and pin apps", "apps", onApps)
+        SettingsOptionCard("Map destinations", "Add, edit or remove saved places", "map", onMap)
+    }
+}
+
+@Composable
+private fun SettingsOptionCard(title: String, subtitle: String, icon: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(82.dp)
+            .background(Color.White.copy(alpha = .085f), RoundedCornerShape(18.dp))
+            .border(1.dp, Color.White.copy(alpha = .14f), RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        DashGlyph(icon, Accent, Modifier.size(28.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, color = Muted, fontSize = 12.sp)
+        }
+        Text("›", color = Color.White.copy(alpha = .65f), fontSize = 26.sp)
+    }
+}
+
+@Composable
+private fun SavedDestinationsPage(
+    modifier: Modifier,
+    destinations: List<SavedMapDestination>,
+    onOpenSettings: () -> Unit
+) {
+    val context = LocalContext.current
+    var pendingDestination by remember { mutableStateOf<SavedMapDestination?>(null) }
+    val locationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        val destination = pendingDestination
+        pendingDestination = null
+        if (result[Manifest.permission.ACCESS_FINE_LOCATION] == true || result[Manifest.permission.ACCESS_COARSE_LOCATION] == true) {
+            destination?.let { openDestinationInNeshan(context, it) }
+        } else {
+            android.widget.Toast.makeText(context, "Location permission is needed to start routing", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun navigate(destination: SavedMapDestination) {
+        val hasLocationPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (hasLocationPermission) {
+            openDestinationInNeshan(context, destination)
+        } else {
+            pendingDestination = destination
+            locationPermissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        }
+    }
+
+    Column(modifier.padding(horizontal = 18.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+            Text("Where to?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        }
+        if (destinations.isEmpty()) {
+            Column(
+                Modifier.fillMaxWidth().weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Box(Modifier.size(72.dp).background(Accent.copy(alpha = .15f), RoundedCornerShape(24.dp)), contentAlignment = Alignment.Center) {
+                    DashGlyph("map", Accent, Modifier.size(36.dp))
+                }
+                Spacer(Modifier.height(4.dp))
+                Text("Your favorite places live here", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text("Add home, work or any destination", color = Muted, fontSize = 12.sp)
+                Spacer(Modifier.height(3.dp))
+                Text("ADD YOUR FIRST PLACE  +", color = Accent, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable(onClick = onOpenSettings).padding(10.dp))
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(4),
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                gridItems(destinations, key = { it.id }) { destination ->
+                    DestinationTile(destination) { navigate(destination) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DestinationTile(destination: SavedMapDestination, onClick: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().height(138.dp)
+            .background(Brush.linearGradient(listOf(Color(0xFF1B2A35), Color(0xFF10161C))), RoundedCornerShape(22.dp))
+            .border(1.dp, Color.White.copy(alpha = .14f), RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick).padding(13.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Box(
+                Modifier.size(52.dp).background(Accent.copy(alpha = .2f), RoundedCornerShape(17.dp))
+                    .border(1.dp, Accent.copy(alpha = .22f), RoundedCornerShape(17.dp)),
+                contentAlignment = Alignment.Center
+            ) { Text(destination.icon, fontSize = 27.sp) }
+            Spacer(Modifier.weight(1f))
+            Box(Modifier.size(36.dp).background(Color.White.copy(alpha = .09f), CircleShape), contentAlignment = Alignment.Center) {
+                DashGlyph("navigate", Accent, Modifier.size(19.dp))
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(destination.name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${destination.latitude}, ${destination.longitude}", color = Muted, fontSize = 9.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun MapDestinationSettingsPage(
+    modifier: Modifier,
+    destinations: List<SavedMapDestination>,
+    onChange: (List<SavedMapDestination>) -> Unit,
+    onBack: () -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var latitudeText by remember { mutableStateOf("") }
+    var longitudeText by remember { mutableStateOf("") }
+    var selectedIcon by remember { mutableStateOf("📍") }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    val latitude = latitudeText.toDoubleOrNull()
+    val longitude = longitudeText.toDoubleOrNull()
+    val valid = name.isNotBlank() && latitude != null && latitude in -90.0..90.0 &&
+        longitude != null && longitude in -180.0..180.0
+
+    Column(
+        modifier.background(Color.White.copy(alpha = .075f), RoundedCornerShape(24.dp))
+            .border(1.dp, Color.White.copy(alpha = .14f), RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(24.dp)).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("‹ SETTINGS", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.clickable(onClick = onBack).padding(end = 12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("MAP DESTINATIONS", color = Color(0xFF9BCBFF), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+                Text("Save places for one-tap routing", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(name, { name = it }, Modifier.weight(1.35f), singleLine = true, label = { Text("Name") })
+            OutlinedTextField(latitudeText, { latitudeText = it }, Modifier.weight(1f), singleLine = true,
+                label = { Text("Latitude") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+            OutlinedTextField(longitudeText, { longitudeText = it }, Modifier.weight(1f), singleLine = true,
+                label = { Text("Longitude") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+            Button(
+                onClick = {
+                    val lat = latitude ?: return@Button
+                    val lon = longitude ?: return@Button
+                    val (fixedLat, fixedLon) = normalizeIranCoordinateOrder(lat, lon)
+                    val updated = if (editingId == null) {
+                        destinations + SavedMapDestination(System.currentTimeMillis().toString(), name.trim(), fixedLat, fixedLon, selectedIcon)
+                    } else {
+                        destinations.map { if (it.id == editingId) it.copy(name = name.trim(), latitude = fixedLat, longitude = fixedLon, icon = selectedIcon) else it }
+                    }
+                    onChange(updated)
+                    name = ""; latitudeText = ""; longitudeText = ""; selectedIcon = "📍"; editingId = null
+                },
+                enabled = valid
+            ) { Text(if (editingId == null) "ADD" else "SAVE") }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("ICON", color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                listOf("📍", "🏠", "💼", "⭐", "☕", "⛽", "🅿️", "🍽️", "🛒", "🏥", "✈️", "🏋️", "🎓").forEach { icon ->
+                    Box(
+                        Modifier.size(40.dp)
+                            .background(if (selectedIcon == icon) Accent.copy(alpha = .26f) else Color.Black.copy(alpha = .16f), RoundedCornerShape(13.dp))
+                            .border(1.dp, if (selectedIcon == icon) Accent else Color.White.copy(alpha = .12f), RoundedCornerShape(13.dp))
+                            .clickable { selectedIcon = icon },
+                        contentAlignment = Alignment.Center
+                    ) { Text(icon, fontSize = 21.sp) }
+                }
+            }
+        }
+        if (destinations.isEmpty()) {
+            Text("Example coordinates: 35.6892, 51.3890", color = Muted, fontSize = 11.sp)
+        } else {
+            Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                destinations.forEach { destination ->
+                    Row(
+                        Modifier.fillMaxWidth().background(Color.Black.copy(alpha = .16f), RoundedCornerShape(13.dp))
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(destination.icon, fontSize = 22.sp, modifier = Modifier.padding(end = 10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(destination.name, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("${destination.latitude}, ${destination.longitude}", color = Muted, fontSize = 10.sp)
+                        }
+                        Text("EDIT", color = Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                editingId = destination.id
+                                name = destination.name
+                                latitudeText = destination.latitude.toString()
+                                longitudeText = destination.longitude.toString()
+                                selectedIcon = destination.icon
+                            }.padding(10.dp))
+                        Text("DELETE", color = Color(0xFFFF6B60), fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                onChange(destinations.filterNot { it.id == destination.id })
+                                if (editingId == destination.id) {
+                                    editingId = null; name = ""; latitudeText = ""; longitudeText = ""; selectedIcon = "📍"
+                                }
+                            }.padding(10.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun readSavedDestinations(preferences: android.content.SharedPreferences): List<SavedMapDestination> = runCatching {
+    val stored = preferences.getString("map_destinations", null) ?: return emptyList()
+    val array = JSONArray(stored)
+    buildList {
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val latitude = item.optDouble("latitude", Double.NaN)
+            val longitude = item.optDouble("longitude", Double.NaN)
+            if (!latitude.isFinite() || !longitude.isFinite()) continue
+            val (fixedLatitude, fixedLongitude) = normalizeIranCoordinateOrder(latitude, longitude)
+            add(
+                SavedMapDestination(
+                    id = item.optString("id", index.toString()),
+                    name = item.optString("name", "Saved place"),
+                    latitude = fixedLatitude,
+                    longitude = fixedLongitude,
+                    icon = item.optString("icon", "📍")
+                )
+            )
+        }
+    }
+}.getOrDefault(emptyList())
+
+private fun parseSharedMapPlace(sharedText: String, sharedTitle: String): SharedMapPlace? {
+    val urls = Regex("https?://[^\\s<>]+").findAll(sharedText)
+        .map { it.value.trimEnd(')', ']', '.', ',') }.toList()
+    val candidates = urls + sharedText
+
+    fun validPlace(latitude: Double?, longitude: Double?): Pair<Double, Double>? {
+        if (latitude == null || longitude == null) return null
+        if (!latitude.isFinite() || !longitude.isFinite()) return null
+        if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return null
+        return normalizeIranCoordinateOrder(latitude, longitude)
+    }
+
+    fun pairIn(value: String?): Pair<Double, Double>? {
+        if (value == null) return null
+        val match = Regex("(-?\\d{1,2}(?:\\.\\d+)?)\\s*,\\s*(-?\\d{1,3}(?:\\.\\d+)?)").find(value) ?: return null
+        return validPlace(match.groupValues[1].toDoubleOrNull(), match.groupValues[2].toDoubleOrNull())
+    }
+
+    for (candidate in candidates) {
+        val uri = runCatching { android.net.Uri.parse(candidate) }.getOrNull()
+        if (uri != null) {
+            val lat = uri.getQueryParameter("lat") ?: uri.getQueryParameter("latitude")
+            val lon = uri.getQueryParameter("lng") ?: uri.getQueryParameter("lon") ?: uri.getQueryParameter("longitude")
+            validPlace(lat?.toDoubleOrNull(), lon?.toDoubleOrNull())?.let { point ->
+                val label = sharedTitle.ifBlank { sharedText.substringBefore("http").trim() }
+                return SharedMapPlace(point.first, point.second, label)
+            }
+            listOf("destination", "daddr", "q", "ll", "query", "center", "origin").forEach { key ->
+                pairIn(uri.getQueryParameter(key))?.let { point ->
+                    val label = sharedTitle.ifBlank { sharedText.substringBefore("http").trim() }
+                    return SharedMapPlace(point.first, point.second, label)
+                }
+            }
+        }
+
+        val googlePlace = Regex("!3d(-?\\d+(?:\\.\\d+)?)!4d(-?\\d+(?:\\.\\d+)?)").find(candidate)
+        val atCoordinate = Regex("@(-?\\d+(?:\\.\\d+)?),(-?\\d+(?:\\.\\d+)?)").find(candidate)
+        val point = googlePlace?.let { validPlace(it.groupValues[1].toDoubleOrNull(), it.groupValues[2].toDoubleOrNull()) }
+            ?: atCoordinate?.let { validPlace(it.groupValues[1].toDoubleOrNull(), it.groupValues[2].toDoubleOrNull()) }
+            ?: pairIn(candidate)
+        if (point != null) {
+            val label = sharedTitle.ifBlank { sharedText.substringBefore("http").trim() }
+            return SharedMapPlace(point.first, point.second, label)
+        }
+    }
+    return null
+}
+
+/** Map shares sometimes provide longitude,latitude. Recognize that order for Iranian coordinates. */
+private fun normalizeIranCoordinateOrder(latitude: Double, longitude: Double): Pair<Double, Double> =
+    if (latitude in 44.0..64.0 && longitude in 24.0..40.0) longitude to latitude else latitude to longitude
+
+private fun resolveSharedMapUrl(url: String): String = runCatching {
+    val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+    connection.instanceFollowRedirects = true
+    connection.connectTimeout = 5_000
+    connection.readTimeout = 5_000
+    connection.setRequestProperty("User-Agent", "132DASH/1.0 (Android map share import)")
+    try {
+        val responseUrl = connection.url.toString()
+        val content = runCatching { connection.inputStream.bufferedReader().use { it.readText().take(256_000) } }.getOrDefault("")
+        "$responseUrl\n$content"
+    } finally {
+        connection.disconnect()
+    }
+}.getOrDefault(url)
+
+private fun encodeDestinations(destinations: List<SavedMapDestination>): String = JSONArray().also { array ->
+    destinations.forEach { destination ->
+        array.put(
+            JSONObject().put("id", destination.id).put("name", destination.name)
+                .put("latitude", destination.latitude).put("longitude", destination.longitude).put("icon", destination.icon)
+        )
+    }
+}.toString()
+
+@Suppress("MissingPermission")
+private fun openDestinationInNeshan(context: android.content.Context, destination: SavedMapDestination) {
+    val (destinationLatitude, destinationLongitude) = normalizeIranCoordinateOrder(destination.latitude, destination.longitude)
+    val locationManager = context.getSystemService(android.content.Context.LOCATION_SERVICE) as LocationManager
+    val fineGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val providers = runCatching {
+        listOfNotNull(
+            if (fineGranted && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) LocationManager.GPS_PROVIDER else null,
+            if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) LocationManager.NETWORK_PROVIDER else null
+        )
+    }.getOrDefault(emptyList())
+
+    val lastKnown = providers.mapNotNull { provider -> runCatching { locationManager.getLastKnownLocation(provider) }.getOrNull() }
+        .maxByOrNull { it.time }
+
+    fun openRoute(location: Location?) {
+        val destinationCoordinates = "$destinationLatitude,$destinationLongitude"
+        val url = if (location != null) {
+            "https://nshn.ir?origin=${location.latitude},${location.longitude}&destination=$destinationCoordinates&vehicle=d"
+        } else {
+            android.widget.Toast.makeText(context, "Current location unavailable; opening destination", android.widget.Toast.LENGTH_SHORT).show()
+            "https://nshn.ir/?lat=$destinationLatitude&lng=$destinationLongitude"
+        }
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+            .onFailure {
+                android.widget.Toast.makeText(context, "Could not open Neshan", android.widget.Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    val currentTime = System.currentTimeMillis()
+    val recentLocation = lastKnown?.takeIf {
+        currentTime - it.time in 0L..(2 * 60 * 1000L) && (!it.hasAccuracy() || it.accuracy <= 500f)
+    }
+    if (recentLocation != null) {
+        openRoute(recentLocation)
+    } else {
+        val provider = providers.firstOrNull()
+        if (provider == null) {
+            openRoute(null)
+        } else {
+            runCatching {
+                locationManager.getCurrentLocation(provider, null, context.mainExecutor) { location -> openRoute(location) }
+            }.onFailure { openRoute(null) }
+        }
+    }
+}
+
+@Composable
 private fun MusicAppSettingsPage(
     modifier: Modifier = Modifier,
     apps: List<MusicAppItem>,
     selectedPackages: Set<String>,
-    onToggle: (String) -> Unit
+    pinnedPackages: Set<String>,
+    isLoading: Boolean,
+    onToggle: (String) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onBack: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
     val filtered = remember(apps, query) {
@@ -557,10 +1170,12 @@ private fun MusicAppSettingsPage(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("‹ SETTINGS", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.clickable(onClick = onBack).padding(end = 12.dp))
             Column(Modifier.weight(1f)) {
-                Text("MUSIC APPS", color = Color(0xFF9BCBFF), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                Text("APP SETTINGS", color = Color(0xFF9BCBFF), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                 Spacer(Modifier.height(4.dp))
-                Text("Choose up to 4 players for your Music page", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text("Choose music players and pin apps to the top row", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
             Text("${selectedPackages.size} selected", color = Color.White.copy(alpha = .68f), fontSize = 12.sp)
         }
@@ -571,11 +1186,16 @@ private fun MusicAppSettingsPage(
             singleLine = true,
             label = { Text("Find an installed app") }
         )
-        if (filtered.isEmpty()) {
+        if (isLoading) {
+            Text("Loading installed apps…", color = Color.White.copy(alpha = .7f), fontSize = 14.sp)
+        } else if (filtered.isEmpty()) {
             Text("No launchable apps found", color = Color.White.copy(alpha = .65f), fontSize = 14.sp)
         } else {
-            Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                filtered.forEach { app ->
+            LazyColumn(
+                Modifier.fillMaxWidth().weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                items(filtered, key = { it.packageName }) { app ->
                     Row(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
                             .background(if (app.packageName in selectedPackages) Color.White.copy(alpha = .07f) else Color.Transparent)
@@ -588,7 +1208,14 @@ private fun MusicAppSettingsPage(
                             Text(app.label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (app.isAudioCategory) Text("Audio app", color = Muted, fontSize = 10.sp)
                         }
-                        Checkbox(checked = app.packageName in selectedPackages, onCheckedChange = { onToggle(app.packageName) })
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(if (app.packageName in pinnedPackages) "PINNED" else "PIN",
+                                color = if (app.packageName in pinnedPackages) Accent else Muted,
+                                fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { onTogglePin(app.packageName) }.padding(horizontal = 8.dp, vertical = 4.dp))
+                            Text("MUSIC", color = Muted, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                            Checkbox(checked = app.packageName in selectedPackages, onCheckedChange = { onToggle(app.packageName) })
+                        }
                     }
                 }
             }
@@ -613,6 +1240,62 @@ private fun discoverMusicApps(context: android.content.Context): List<MusicAppIt
             suggestedWords.any(searchableName::contains))
     }.distinctBy { it.packageName }
         .sortedWith(compareByDescending<MusicAppItem> { it.isAudioCategory }.thenBy { it.label.lowercase() })
+}
+
+/** Persistent app/icon snapshot so Apps and Settings can render before PackageManager refresh finishes. */
+private object LauncherCatalogCache {
+    private const val INDEX_FILE = "launcher_catalog.json"
+    private const val ICON_DIRECTORY = "launcher_catalog_icons"
+
+    fun read(context: android.content.Context): List<MusicAppItem> = runCatching {
+        val indexFile = File(context.filesDir, INDEX_FILE)
+        if (!indexFile.isFile) return emptyList()
+        val iconDirectory = File(context.filesDir, ICON_DIRECTORY)
+        val entries = JSONArray(indexFile.readText())
+        buildList {
+            for (index in 0 until entries.length()) {
+                val entry = entries.optJSONObject(index) ?: continue
+                val packageName = entry.optString("package")
+                val bitmapFile = File(iconDirectory, "${packageName}.png")
+                if (packageName.isBlank() || !bitmapFile.isFile) continue
+                val bitmap = BitmapFactory.decodeFile(bitmapFile.absolutePath) ?: continue
+                add(
+                    MusicAppItem(
+                        packageName = packageName,
+                        label = entry.optString("label", packageName),
+                        icon = bitmap.asImageBitmap(),
+                        isAudioCategory = entry.optBoolean("audio"),
+                        suggestedForMusic = entry.optBoolean("music")
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun write(context: android.content.Context, apps: List<MusicAppItem>) {
+        runCatching {
+            val iconDirectory = File(context.filesDir, ICON_DIRECTORY).apply { mkdirs() }
+            val entries = JSONArray()
+            apps.forEach { app ->
+                val bitmapFile = File(iconDirectory, "${app.packageName}.png")
+                if (!bitmapFile.isFile) {
+                    runCatching {
+                        bitmapFile.outputStream().use { output ->
+                            app.icon.asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, output)
+                        }
+                    }
+                }
+                entries.put(
+                    JSONObject().put("package", app.packageName).put("label", app.label)
+                        .put("audio", app.isAudioCategory).put("music", app.suggestedForMusic)
+                )
+            }
+            val indexFile = File(context.filesDir, INDEX_FILE)
+            val temporaryFile = File(context.filesDir, "$INDEX_FILE.tmp")
+            temporaryFile.writeText(entries.toString())
+            if (!temporaryFile.renameTo(indexFile)) indexFile.writeText(entries.toString())
+        }
+    }
 }
 
 private fun launchMusicApp(context: android.content.Context, packageName: String) {
@@ -648,15 +1331,102 @@ private fun rememberMediaSessionController(): MediaSessionController? {
 @Composable
 private fun CompactSpeed(modifier: Modifier = Modifier) {
     val shape = RoundedCornerShape(20.dp)
+    val gps = rememberGpsSpeed()
     Column(modifier.background(Color(0xFF172027).copy(alpha = .88f), shape)
         .border(1.dp, Color.White.copy(alpha = .12f), shape).padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.Center) {
         Text("GPS  ·  KM/H", color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
         Row(verticalAlignment = Alignment.Bottom) {
-            Text("0", color = Color.White, fontSize = 38.sp, lineHeight = 40.sp, fontWeight = FontWeight.Light)
+            Text(gps.speedKmh?.toString() ?: "--", color = speedColor(gps.speedKmh), fontSize = 38.sp, lineHeight = 40.sp, fontWeight = FontWeight.Light)
             Text(" km/h", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(bottom = 5.dp, start = 3.dp))
         }
+        Text(gps.status, color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = if (gps.hasPermission) Modifier else Modifier.clickable(onClick = gps.requestPermission))
     }
+}
+
+private data class GpsSpeedState(
+    val speedKmh: Int?,
+    val hasPermission: Boolean,
+    val status: String,
+    val requestPermission: () -> Unit
+)
+
+@Composable
+private fun rememberGpsSpeed(): GpsSpeedState {
+    val context = LocalContext.current
+    val fineGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val coarseGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    var hasPermission by remember { mutableStateOf(fineGranted || coarseGranted) }
+    var speedKmh by remember { mutableStateOf<Int?>(null) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        hasPermission = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+    }
+    val requestPermission = {
+        permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+    }
+
+    DisposableEffect(hasPermission) {
+        if (!hasPermission) {
+            speedKmh = null
+            onDispose { }
+        } else {
+            val locationManager = context.getSystemService(android.content.Context.LOCATION_SERVICE) as LocationManager
+            val provider = runCatching {
+                when {
+                    locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+                    locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+                    else -> null
+                }
+            }.getOrNull()
+            var previousLocation: Location? = null
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    val previous = previousLocation
+                    val currentIsAccurate = !location.hasAccuracy() || location.accuracy <= 75f
+                    val previousIsAccurate = previous == null || !previous.hasAccuracy() || previous.accuracy <= 75f
+                    val metersPerSecond = when {
+                        location.hasSpeed() -> location.speed
+                        currentIsAccurate && previousIsAccurate && previous != null &&
+                            location.elapsedRealtimeNanos > previous.elapsedRealtimeNanos -> {
+                            val seconds = (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1_000_000_000f
+                            location.distanceTo(previous) / seconds
+                        }
+                        else -> 0f
+                    }
+                    val kmh = (metersPerSecond * 3.6f).coerceAtLeast(0f)
+                    speedKmh = if (kmh < 2f) 0 else kmh.roundToInt()
+                    previousLocation = Location(location)
+                }
+                override fun onProviderEnabled(provider: String) = Unit
+                override fun onProviderDisabled(provider: String) {
+                    speedKmh = null
+                }
+                @Deprecated("Deprecated in Android")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+            }
+            if (provider != null) {
+                runCatching { locationManager.requestLocationUpdates(provider, 500L, 0f, listener, Looper.getMainLooper()) }
+            }
+            onDispose { runCatching { locationManager.removeUpdates(listener) } }
+        }
+    }
+
+    val status = when {
+        !hasPermission -> "Tap to allow location"
+        speedKmh == null -> "Waiting for GPS signal"
+        else -> "GPS signal active"
+    }
+    return GpsSpeedState(speedKmh, hasPermission, status, requestPermission)
+}
+
+private fun speedColor(speedKmh: Int?): Color = when {
+    speedKmh == null -> Color.White
+    speedKmh > 120 -> Color(0xFFFF453A)
+    speedKmh > 80 -> Color(0xFFFFD60A)
+    else -> Color.White
 }
 
 @Composable
@@ -713,7 +1483,7 @@ private fun LandscapeMap(modifier: Modifier = Modifier) {
 
 /** Minimal transport for the widget: previous, play/pause, next. Track list and seeking live on the Music page. */
 @Composable
-private fun LandscapePlayer(modifier: Modifier = Modifier, media: MediaSessionController?) {
+private fun LandscapePlayer(modifier: Modifier = Modifier, media: MediaSessionController?, onOpenMusic: () -> Unit) {
     val context = LocalContext.current
     val active = media?.current()
     val playing = MediaSessionController.isPlaying(active)
@@ -731,8 +1501,9 @@ private fun LandscapePlayer(modifier: Modifier = Modifier, media: MediaSessionCo
             else -> appLabel ?: "Play something in your music app"
         },
         cover = MediaSessionController.cover(active)?.asImageBitmap(),
-        sourceIcon = MediaSessionController.appIcon(context, active)?.asImageBitmap(),
+        appLabel = appLabel,
         playing = playing,
+        onOpenMusic = onOpenMusic,
         onPrevious = { media?.previous() },
         onToggle = { if (hasAccess) media?.playPause() else openNotificationAccessSettings(context) },
         onNext = { media?.next() }
@@ -745,14 +1516,16 @@ private fun GlassPlayerCard(
     title: String,
     artist: String,
     cover: androidx.compose.ui.graphics.ImageBitmap?,
-    sourceIcon: androidx.compose.ui.graphics.ImageBitmap?,
+    appLabel: String?,
     playing: Boolean,
+    onOpenMusic: () -> Unit,
     onPrevious: () -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit
 ) {
     val shape = RoundedCornerShape(24.dp)
-    Box(modifier.clip(shape).background(Color(0xFF111820)).border(1.dp, Color.White.copy(alpha = .14f), shape)) {
+    Box(modifier.clip(shape).background(Color(0xFF111820)).border(1.dp, Color.White.copy(alpha = .14f), shape)
+        .clickable(onClick = onOpenMusic)) {
         if (cover != null) {
             Image(
                 bitmap = cover,
@@ -774,27 +1547,14 @@ private fun GlassPlayerCard(
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 18.dp), verticalArrangement = Arrangement.SpaceBetween) {
             Row(verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f)) {
-                    Text("NOW PLAYING", color = Color.White.copy(alpha = .72f), fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold, letterSpacing = 1.7.sp)
-                    Spacer(Modifier.height(9.dp))
-                    Text(title, color = Color.White, fontSize = 20.sp, lineHeight = 24.sp,
+                    Text((appLabel ?: "MUSIC PLAYER").uppercase(), color = Accent, fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold, letterSpacing = 1.3.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(7.dp))
+                    Text(title, color = Color.White, fontSize = 22.sp, lineHeight = 26.sp,
                         fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(4.dp))
                     Text(artist, color = Color.White.copy(alpha = .74f), fontSize = 13.sp,
                         fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Box(
-                    Modifier.padding(start = 12.dp).size(42.dp)
-                        .background(Color.White.copy(alpha = .16f), RoundedCornerShape(13.dp))
-                        .border(1.dp, Color.White.copy(alpha = .2f), RoundedCornerShape(13.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (sourceIcon != null) {
-                        Image(sourceIcon, contentDescription = "Music app", contentScale = ContentScale.Fit,
-                            modifier = Modifier.size(27.dp).clip(RoundedCornerShape(7.dp)))
-                    } else {
-                        DashGlyph("music", Color.White, Modifier.size(21.dp))
-                    }
                 }
             }
 
@@ -923,6 +1683,7 @@ private fun PortraitPlayer(media: MediaSessionController?) {
 
 @Composable
 private fun SpeedCard(modifier: Modifier = Modifier) {
+    val gps = rememberGpsSpeed()
     Column(modifier.height(174.dp).background(Panel, RoundedCornerShape(24.dp)).padding(16.dp), verticalArrangement = Arrangement.SpaceBetween) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("GPS SPEED", color = Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
@@ -930,10 +1691,11 @@ private fun SpeedCard(modifier: Modifier = Modifier) {
             Box(Modifier.size(7.dp).background(Accent, CircleShape))
         }
         Row(verticalAlignment = Alignment.Bottom) {
-            Text("0", color = Color.White, fontSize = 54.sp, lineHeight = 56.sp, fontWeight = FontWeight.Light)
+            Text(gps.speedKmh?.toString() ?: "--", color = speedColor(gps.speedKmh), fontSize = 54.sp, lineHeight = 56.sp, fontWeight = FontWeight.Light)
             Text(" km/h", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 9.dp, start = 4.dp))
         }
-        Text("Waiting for GPS signal", color = Muted, fontSize = 11.sp)
+        Text(gps.status, color = Muted, fontSize = 11.sp,
+            modifier = if (gps.hasPermission) Modifier else Modifier.clickable(onClick = gps.requestPermission))
     }
 }
 
