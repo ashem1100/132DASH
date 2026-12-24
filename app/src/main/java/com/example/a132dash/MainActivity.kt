@@ -19,6 +19,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -56,6 +63,7 @@ import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -64,6 +72,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -76,6 +85,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -231,6 +241,22 @@ class MainActivity : ComponentActivity() {
         receiveSharedMapIntent(intent)
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val preferences = getSharedPreferences("dashboard_settings", android.content.Context.MODE_PRIVATE)
+        if (preferences.getBoolean("floating_return_enabled", false) && android.provider.Settings.canDrawOverlays(this)) {
+            androidx.core.content.ContextCompat.startForegroundService(
+                this,
+                Intent(this, com.example.a132dash.FloatingDashboardService::class.java)
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        stopService(Intent(this, com.example.a132dash.FloatingDashboardService::class.java))
+    }
+
     private fun receiveSharedMapIntent(intent: Intent?) {
         if (intent == null) return
         val sharedText = when (intent.action) {
@@ -325,6 +351,26 @@ private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () 
     val media = rememberMediaSessionController()
     val context = LocalContext.current
     val preferences = remember(context) { context.getSharedPreferences("dashboard_settings", android.content.Context.MODE_PRIVATE) }
+    var floatingEnabled by remember(context) {
+        mutableStateOf(preferences.getBoolean("floating_return_enabled", false) && android.provider.Settings.canDrawOverlays(context))
+    }
+    val overlayPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val granted = android.provider.Settings.canDrawOverlays(context)
+        floatingEnabled = granted
+        preferences.edit().putBoolean("floating_return_enabled", granted).apply()
+        if (!granted) android.widget.Toast.makeText(context, "Allow display over other apps to enable the floating button", android.widget.Toast.LENGTH_LONG).show()
+    }
+    val dashboardLifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    DisposableEffect(dashboardLifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                floatingEnabled = preferences.getBoolean("floating_return_enabled", false) &&
+                    android.provider.Settings.canDrawOverlays(context)
+            }
+        }
+        dashboardLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { dashboardLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var selectedMusicPackages by remember(context) {
         mutableStateOf(preferences.getStringSet("music_apps", null)?.toSet() ?: emptySet())
     }
@@ -385,23 +431,44 @@ private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () 
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
         Row(Modifier.fillMaxWidth().height(30.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("132 DASH", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.8.sp)
-            Spacer(Modifier.weight(1f))
-            Text("☁  18°", color = Muted, fontSize = 11.sp)
-            Spacer(Modifier.width(12.dp))
-            Text("8:42 PM", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Box(Modifier.fillMaxWidth().height(30.dp)) {
+                Image(
+                    painter = painterResource(R.drawable.dash),
+                    contentDescription = "132 DASH",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.align(Alignment.Center).width(126.dp).height(22.dp)
+                )
+                Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically) {
+                    Text("☁  18°", color = Muted, fontSize = 11.sp)
+                    Spacer(Modifier.width(12.dp))
+                    Text("8:42 PM", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
         }
 
-        if (selectedTab == "Music") {
-            MusicPage(
-                Modifier.weight(1f).fillMaxWidth(),
-                media,
-                allMusicLaunchers.filter { it.packageName in selectedMusicPackages }
-            )
-        } else if (selectedTab == "Settings") {
-            when (settingsSection) {
-                "apps" -> MusicAppSettingsPage(
-                    Modifier.weight(1f).fillMaxWidth(),
+        AnimatedContent(
+            targetState = selectedTab to settingsSection,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            transitionSpec = {
+                val direction = when {
+                    initialState.first == targetState.first && initialState.second == null && targetState.second != null -> 1
+                    initialState.first == targetState.first && initialState.second != null && targetState.second == null -> -1
+                    listOf("Drive", "Music", "Navigate", "Apps", "Settings").indexOf(targetState.first) >=
+                        listOf("Drive", "Music", "Navigate", "Apps", "Settings").indexOf(initialState.first) -> 1
+                    else -> -1
+                }
+                (fadeIn(tween(180, easing = FastOutSlowInEasing)) +
+                    slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { width -> direction * width / 14 }) togetherWith
+                    (fadeOut(tween(150, easing = FastOutSlowInEasing)) +
+                        slideOutHorizontally(tween(210, easing = FastOutSlowInEasing)) { width -> -direction * width / 14 })
+            },
+            label = "dashboard page transition"
+        ) { (tab, section) ->
+            when {
+                tab == "Music" -> MusicPage(Modifier.fillMaxSize(), media,
+                    allMusicLaunchers.filter { it.packageName in selectedMusicPackages })
+                tab == "Settings" && section == "apps" -> MusicAppSettingsPage(
+                    Modifier.fillMaxSize(),
                     apps = allMusicLaunchers,
                     selectedPackages = selectedMusicPackages,
                     pinnedPackages = pinnedPackages,
@@ -418,11 +485,9 @@ private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () 
                         preferences.edit().putStringSet("music_apps", selectedMusicPackages.toSet()).apply()
                     },
                     onTogglePin = { packageName ->
-                        val updatedPins = if (packageName in pinnedPackages) {
-                            pinnedPackages - packageName
-                        } else if (pinnedPackages.size < 6) {
-                            pinnedPackages + packageName
-                        } else {
+                        val updatedPins = if (packageName in pinnedPackages) pinnedPackages - packageName
+                        else if (pinnedPackages.size < 6) pinnedPackages + packageName
+                        else {
                             android.widget.Toast.makeText(context, "You can pin up to 6 apps", android.widget.Toast.LENGTH_SHORT).show()
                             pinnedPackages
                         }
@@ -431,8 +496,8 @@ private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () 
                     },
                     onBack = { settingsSection = null }
                 )
-                "map" -> MapDestinationSettingsPage(
-                    Modifier.weight(1f).fillMaxWidth(),
+                tab == "Settings" && section == "map" -> MapDestinationSettingsPage(
+                    Modifier.fillMaxSize(),
                     destinations = savedDestinations,
                     onChange = { updated ->
                         savedDestinations = updated
@@ -440,34 +505,45 @@ private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () 
                     },
                     onBack = { settingsSection = null }
                 )
-                else -> SettingsHomePage(
-                    Modifier.weight(1f).fillMaxWidth(),
+                tab == "Settings" -> SettingsHomePage(
+                    Modifier.fillMaxSize(),
                     onApps = { settingsSection = "apps" },
-                    onMap = { settingsSection = "map" }
+                    onMap = { settingsSection = "map" },
+                    floatingEnabled = floatingEnabled,
+                    onToggleFloating = { enabled ->
+                        if (!enabled) {
+                            floatingEnabled = false
+                            preferences.edit().putBoolean("floating_return_enabled", false).apply()
+                            context.stopService(Intent(context, FloatingDashboardService::class.java))
+                        } else if (android.provider.Settings.canDrawOverlays(context)) {
+                            floatingEnabled = true
+                            preferences.edit().putBoolean("floating_return_enabled", true).apply()
+                        } else {
+                            val overlayIntent = Intent(
+                                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                android.net.Uri.parse("package:${context.packageName}")
+                            )
+                            overlayPermissionLauncher.launch(overlayIntent)
+                        }
+                    }
                 )
-            }
-        } else if (selectedTab == "Apps") {
-            AppsPage(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                apps = allMusicLaunchers,
-                pinnedPackages = pinnedPackages,
-                isLoading = !appListLoaded,
-                onLaunch = { launchMusicApp(context, it.packageName) }
-            )
-        } else if (selectedTab == "Map") {
-            SavedDestinationsPage(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                destinations = savedDestinations,
-                onOpenSettings = { selectedTab = "Settings"; settingsSection = "map" }
-            )
-        } else {
-            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Column(Modifier.weight(.85f).fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    CompactSpeed(Modifier.weight(.72f).fillMaxWidth())
-                    CompactCar(Modifier.weight(1.28f).fillMaxWidth(), carRotation) { carTapped = !carTapped }
+                tab == "Apps" -> AppsPage(
+                    modifier = Modifier.fillMaxSize(), apps = allMusicLaunchers,
+                    pinnedPackages = pinnedPackages, isLoading = !appListLoaded,
+                    onLaunch = { launchMusicApp(context, it.packageName) }
+                )
+                tab == "Navigate" -> SavedDestinationsPage(
+                    modifier = Modifier.fillMaxSize(), destinations = savedDestinations,
+                    onOpenSettings = { selectedTab = "Settings"; settingsSection = "map" }
+                )
+                else -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.weight(.85f).fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CompactSpeed(Modifier.weight(.72f).fillMaxWidth())
+                        CompactCar(Modifier.weight(1.28f).fillMaxWidth(), carRotation) { carTapped = !carTapped }
+                    }
+                    LandscapeMap(Modifier.weight(1.5f).fillMaxSize())
+                    LandscapePlayer(Modifier.weight(1.15f).fillMaxSize(), media) { selectedTab = "Music" }
                 }
-                LandscapeMap(Modifier.weight(1.5f).fillMaxSize())
-                LandscapePlayer(Modifier.weight(1.15f).fillMaxSize(), media) { selectedTab = "Music" }
             }
         }
 
@@ -479,11 +555,16 @@ private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () 
             listOf(
                 "Drive" to "home",
                 "Music" to "music",
-                "Map" to "map",
+                "Navigate" to "navigate",
                 "Apps" to "apps",
                 "Settings" to "settings"
             ).forEach { (label, icon) ->
                 val active = selectedTab == label
+                val iconScale by animateFloatAsState(
+                    targetValue = if (active) 1.08f else .96f,
+                    animationSpec = tween(200, easing = FastOutSlowInEasing),
+                    label = "$label nav icon scale"
+                )
                 Column(
                     Modifier.weight(1f).fillMaxSize()
                         .background(
@@ -499,7 +580,8 @@ private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () 
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
                 ) {
-                    DashGlyph(icon, if (active) Color(0xFF66B6FF) else Color.White.copy(alpha = .78f), Modifier.size(24.dp))
+                    DashGlyph(icon, if (active) Color(0xFF66B6FF) else Color.White.copy(alpha = .78f),
+                        Modifier.size(24.dp).graphicsLayer { scaleX = iconScale; scaleY = iconScale })
                     Text(label, color = if (active) Color.White else Color(0xFFC2CBD1), fontSize = 11.sp, lineHeight = 13.sp,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
                 }
@@ -530,7 +612,7 @@ private fun LandscapeDashboard(sharedPlace: SharedMapPlace?, onShareHandled: () 
                         )
                         savedDestinations = savedDestinations + added
                         preferences.edit().putString("map_destinations", encodeDestinations(savedDestinations)).apply()
-                        selectedTab = "Map"
+                        selectedTab = "Navigate"
                         onShareHandled()
                     }) { Text("SAVE") }
                 },
@@ -777,9 +859,42 @@ private fun AppTile(app: MusicAppItem, onLaunch: (MusicAppItem) -> Unit) {
 }
 
 @Composable
-private fun SettingsHomePage(modifier: Modifier, onApps: () -> Unit, onMap: () -> Unit) {
-    Column(modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+private fun SettingsHomePage(
+    modifier: Modifier,
+    onApps: () -> Unit,
+    onMap: () -> Unit,
+    floatingEnabled: Boolean,
+    onToggleFloating: (Boolean) -> Unit
+) {
+    Column(
+        modifier.padding(horizontal = 18.dp, vertical = 8.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
         Text("SETTINGS", color = Color(0xFF9BCBFF), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+        Row(
+            Modifier.fillMaxWidth().height(82.dp)
+                .background(Brush.horizontalGradient(listOf(Color(0xFF182630), Color(0xFF111820))), RoundedCornerShape(20.dp))
+                .border(1.dp, if (floatingEnabled) Accent.copy(alpha = .38f) else Color.White.copy(alpha = .13f), RoundedCornerShape(20.dp))
+                .clickable { onToggleFloating(!floatingEnabled) }
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                Modifier.size(42.dp).background(Accent.copy(alpha = .2f), CircleShape)
+                    .border(1.dp, Accent.copy(alpha = .35f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("132", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("Return to 132 DASH", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Show a movable button over other apps. Tap it to come back.",
+                    color = Muted, fontSize = 10.sp, lineHeight = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Switch(checked = floatingEnabled, onCheckedChange = onToggleFloating, modifier = Modifier.scale(.85f))
+        }
         SettingsOptionCard("Apps", "Choose music players and pin apps", "apps", onApps)
         SettingsOptionCard("Map destinations", "Add, edit or remove saved places", "map", onMap)
     }
@@ -832,8 +947,8 @@ private fun SavedDestinationsPage(
         }
     }
 
-    Column(modifier.padding(horizontal = 18.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+    Column(modifier.padding(horizontal = 18.dp, vertical = 0.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.fillMaxWidth().height(32.dp), contentAlignment = Alignment.Center) {
             Text("Where to?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
         }
         if (destinations.isEmpty()) {
